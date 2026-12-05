@@ -5,7 +5,7 @@
 # Each is the disk-bound 24 h job of the same workload with 100 B rows instead of
 # 4 x 256 B, the same logical size and the same stress mix. Scylla comes from a BYO
 # build of raphaelsc/scylla (or the AMI baked from it); the controller is selected
-# through scylla.yaml.
+# with ALTER CLUSTER (CQL cluster config), see pre_create_keyspace.
 #
 # Why CPU-bound: with small rows the per-row CPU cost (CQL, memtable, merging rows in
 # compaction) is the bottleneck and the disk has headroom, so compaction shares buy
@@ -52,7 +52,7 @@ test_metadata:
   description: >-
     Compaction controller comparison, CPU-bound trickle-write workload (~13,000 new-key
     writes/s of 100 B rows against unthrottled reads) with controller v1 selected via
-    scylla.yaml. ScyllaDB build on a single small node, RF 1, ICS table, 1B-row
+    CQL cluster config. ScyllaDB build on a single small node, RF 1, ICS table, 1B-row
     population then 24 hours of a throttled new-key write stream plus a saturating
     uniform read stream. Small rows keep the DB CPUs saturated with the disk below
     its limit, so compaction only gets the CPU its shares allow. No nemesis.
@@ -85,14 +85,6 @@ use_mgmt: false
 # disk-bound trickle job.
 append_scylla_yaml:
   rf_rack_valid_keyspaces: true
-  compaction_controller: backlog_proportional
-  # v1 reaches its maximum shares at a normalized backlog of this factor (backlog over
-  # the shard's memory; default 30). The disk-bound trickle job keeps the factor of the
-  # i8g.large jobs (468 GB over 16 GiB, 29:1) on this node too, so v1 reacts the same
-  # in every job of the comparison: a 69:1 disk-to-memory node, the ratio the
-  # controllers are designed for, sees 69/29 = 2.4x the normalized backlog for the
-  # same share of its disk, and 30 x 29 / 69 = 13.
-  compaction_normalization_factor: 13
 
 # Scylla command line: the SCT defaults (setting append_scylla_args replaces them)
 # plus debug logging of the compaction rate/controller logger, so the per-minute
@@ -110,6 +102,17 @@ append_scylla_args: >-
 # pre-created schema wins over the one in its -schema option. The table keeps the
 # standard cassandra-stress columns; with -col n=FIXED(1) only C0 is written.
 pre_create_keyspace:
+  # The controller options are CQL cluster config options: scylla.yaml does not accept
+  # them (build dcf5e753fd7e logged "Unknown option" for both and ran v1 with the
+  # default factor in every job of 2026-12-03). Set before the prepare, for the cluster.
+  - "ALTER CLUSTER WITH compaction_controller = 'backlog_proportional';"
+  # v1 reaches its maximum shares at a normalized backlog of this factor (backlog over
+  # the shard's memory; default 30). The disk-bound trickle job keeps the factor of the
+  # i8g.large jobs (468 GB over 16 GiB, 29:1) on this node too, so v1 reacts the same
+  # in every job of the comparison: a 69:1 disk-to-memory node, the ratio the
+  # controllers are designed for, sees 69/29 = 2.4x the normalized backlog for the
+  # same share of its disk, and 30 x 29 / 69 = 13.
+  - "ALTER CLUSTER WITH compaction_normalization_factor = 13.0;"
   - "CREATE KEYSPACE IF NOT EXISTS keyspace1 WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 2};"
   - "CREATE TABLE IF NOT EXISTS keyspace1.standard1 (key blob PRIMARY KEY, \"C0\" blob, \"C1\" blob, \"C2\" blob, \"C3\" blob) WITH compaction = {'class': 'IncrementalCompactionStrategy', 'min_threshold': '2'} AND tablets = {'min_tablet_count': '2', 'max_tablet_count': '2'};"
 
