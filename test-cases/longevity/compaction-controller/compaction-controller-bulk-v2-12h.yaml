@@ -1,9 +1,9 @@
 # Compaction controller comparison: bulk ingestion, then reads, controller v2.
 #
 # The 12-hour variant of the bulk job: about 10 h of bulk load with no reads,
-# followed by 2 h of reads. Scylla comes from a BYO build of
-# raphaelsc/scylla branch v2-work-over-deadline (or the AMI baked from it); the
-# controller is selected through scylla.yaml.
+# followed by 2 h of reads. Scylla comes from a BYO build of raphaelsc/scylla (or the
+# AMI baked from it); the controller is selected with ALTER CLUSTER (CQL cluster
+# config), see pre_create_keyspace.
 #
 # Cluster: 1 DB node (i8ge.large), RF 1, 1 loader, 1 monitor, no nemesis.
 # i8ge.large, not the i8g.large of the other controller jobs: the same Graviton4
@@ -24,18 +24,18 @@
 #          compaction's temporary space; at 1 KB rows it is about 3 TB.
 #   reads: 2 h of cassandra-stress read, 400 threads, uniform over the 3000M keys.
 #
-# What it tests. With no reads, controller v2's read discount sits at its floor of
-# 1/min_threshold and its target at the ingestion rate: compaction keeps up with the
-# flushes but lets the tiers grow to min_threshold^2 runs instead of merging the
-# surplus by its deadline, so the writes keep the CPU. v1 reads the backlog and goes
-# to maximum shares against saturating writes. Compare the load's rows/s and write
-# p99 first. Then the reads: with unique keys a point read touches one sstable
-# whatever the tree holds (bloom filters skip the rest), so the discount stays at
-# the floor through the read hour and v2 keeps its deferred tree; what the reads
-# pay for is the sstable count itself, a bloom filter check per sstable. Compare
-# read p99 over the hour, the live sstable count, and how the drain proceeds in
-# the compaction_rates log (v2) and the shares (both). The write-heavy jobs cover
-# reads on an overwritten tree; this one covers the deferral and what it leaves.
+# What it tests. During the load the table is only ingested: unique keys (survival
+# ratio ~1), no reads (reads per write 0) and the disk below 80%, so v2's ingestion
+# score is 1 and its target gets the full discount (2/3 of what the pending tiers
+# need), letting each tier grow to at most twice min_threshold before compaction
+# catches up, so the writes keep the CPU. v1 reads the backlog and raises its shares
+# as the tree grows against saturating writes. Compare the load's rows/s and write
+# p99 first, then the backlog and the tier structure (compaction_rates log, v2).
+# Then the reads: with no writes, reads per write is infinite and the discount ends,
+# so v2 asks for every pending tier's full need. Compare read p99 over the two hours,
+# the live sstable count, and how the backlog drains (v2 target and achieved, shares
+# of both). The write-heavy jobs cover reads on an overwritten tree; this one covers
+# the deferral and what it leaves.
 #
 # The load must leave no spare capacity, or compaction takes the idle CPU whatever
 # the shares and the controllers are indistinguishable: check in the first minutes
@@ -50,7 +50,7 @@ prepare_stress_duration: 720
 test_metadata:
   description: >-
     Compaction controller comparison, bulk ingestion workload with controller v2
-    selected via scylla.yaml: 3000M rows of unique keys written unthrottled with no
+    selected via CQL cluster config: 3000M rows of unique keys written unthrottled with no
     reads (about 10 h), then two hours of reads. BYO ScyllaDB build on a single small node, RF 1,
     ICS table. No nemesis.
   test_type: longevity
@@ -80,7 +80,6 @@ use_mgmt: false
 # Setting append_scylla_yaml replaces the default dict, so keep rf_rack_valid_keyspaces.
 append_scylla_yaml:
   rf_rack_valid_keyspaces: true
-  compaction_controller: v2
   # As in the moderate and write-heavy jobs: ICS compacts any tier of 2 runs when none
   # holds min_threshold (4) runs unless this is set, and both controllers count only the
   # tiers at min_threshold. Enforced so both shards compact the same way and the
@@ -103,6 +102,10 @@ append_scylla_args: >-
 # pre-created schema wins over the one in its -schema option. One column, as the
 # load writes one.
 pre_create_keyspace:
+  # The controller options are CQL cluster config options: scylla.yaml does not accept
+  # them (build dcf5e753fd7e logged "Unknown option" for both and ran v1 with the
+  # default factor in every job of 2026-12-03). Set before the prepare, for the cluster.
+  - "ALTER CLUSTER WITH compaction_controller = 'rate_matching';"
   - "CREATE KEYSPACE IF NOT EXISTS keyspace1 WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 2};"
   - "CREATE TABLE IF NOT EXISTS keyspace1.standard1 (key blob PRIMARY KEY, \"C0\" blob) WITH compaction = {'class': 'IncrementalCompactionStrategy'} AND tablets = {'min_tablet_count': '2', 'max_tablet_count': '2'};"
 
