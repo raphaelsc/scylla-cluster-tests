@@ -27,8 +27,6 @@
 #            key distribution over the populated range.
 #
 # How to tell the load is right (check in the first hour, before comparing v1 and v2):
-#   - 4 shards (if Scylla reserves a vCPU for interrupts there are 3, and the 4
-#     tablets no longer map one per shard);
 #   - reactor at 95-100% on every shard;
 #   - disk below saturation and compaction I/O queue delay below a few ms;
 #   - bloom filter memory: 666M keys x 6-8 versions is ~5-6.5 GB of the 32 GB of RAM.
@@ -83,11 +81,14 @@ append_scylla_yaml:
 
 # Scylla command line: the SCT defaults (setting append_scylla_args replaces them)
 # plus debug logging of the compaction rate/controller logger, so the per-minute
-# controller decisions are in the DB logs next to the metrics.
+# controller decisions are in the DB logs next to the metrics. --smp 4 pins one shard per
+# vCPU, so the 4 tablets map one per shard: perftune reserves no CPU for interrupts on
+# 4 vCPUs, and if fewer CPUs were left to Scylla it would fail to start instead of
+# silently running 3 shards.
 append_scylla_args: >-
   --blocked-reactor-notify-ms 25 --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc
   --abort-on-internal-error 1 --abort-on-ebadf 1 --enable-sstable-key-validation 1
-  --logger-log-level compaction_rates=debug
+  --logger-log-level compaction_rates=debug --smp 4
 
 # One tablet replica per shard. i7ie.xlarge has 4 vCPUs, so 4 shards; one node with RF 1 gives
 # 4 tablet replicas, one per shard.
