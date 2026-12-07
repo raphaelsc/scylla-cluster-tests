@@ -25,10 +25,9 @@
 #            so reads miss cache). 800 threads; ~25 min if the rate doubles from the
 #            110K rows/s of i8g.large, ~45 min if it does not.
 #   stress:  12 h of cassandra-stress mixed, 95% writes / 5% reads, NOT throttled,
-#            600 threads (150 per shard against 100 on i8g.large: the x86 vCPUs are
-#            hyperthreads, two per core, and the extra queue depth keeps every
-#            reactor busy), uniform key distribution over the populated range so
-#            reads miss cache.
+#            400 threads (100 per shard, as on i8g.large, where it kept the
+#            reactors at 100%), uniform key distribution over the populated range
+#            so reads miss cache.
 #
 # How to tell the load is right (check in the first hour, before comparing v1 and v2):
 #   - 4 shards (if Scylla reserves a vCPU for interrupts there are 3, and the 4
@@ -119,7 +118,7 @@ stress_cmd: >-
   cassandra-stress mixed no-warmup cl=ONE duration=720m 'ratio(write=19,read=1)'
   -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=1) compaction(strategy=IncrementalCompactionStrategy)'
   -mode cql3 native
-  -rate threads=600
+  -rate threads=400
   -pop 'dist=UNIFORM(1..300000000)'
   -col 'n=FIXED(1) size=FIXED(100)'
   -log interval=5

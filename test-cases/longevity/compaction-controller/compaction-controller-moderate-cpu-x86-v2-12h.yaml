@@ -23,9 +23,9 @@
 #            deep). 800 threads; ~55 min at twice the 110K rows/s of i8g.large,
 #            longer if it slows as the tree grows.
 #   stress:  12 h of cassandra-stress mixed, 40% writes / 60% reads, NOT throttled,
-#            1000 threads (250 per shard against 200 on i8g.large: the x86 vCPUs
-#            are hyperthreads, two per core, and the extra queue depth keeps every
-#            reactor busy), uniform key distribution over the populated range.
+#            400 threads (100 per shard, as in the write-heavy jobs; the i8g.large
+#            moderate job ran 200 per shard), uniform key distribution over the
+#            populated range. Raise it only if a reactor sits below ~95%.
 #
 # How to tell the load is right (check in the first hour, before comparing v1 and v2):
 #   - 4 shards (if Scylla reserves a vCPU for interrupts there are 3, and the 4
@@ -47,7 +47,7 @@ test_metadata:
     Compaction controller comparison, CPU-bound moderate-write workload (40% writes /
     60% reads, 100 B rows) with controller v2 selected via CQL cluster config. ScyllaDB build
     on a single i7ie.xlarge node (x86), RF 1, ICS table, 666M-row population then 12 hours of
-    unthrottled cassandra-stress mixed load (1000 threads) with a uniform key
+    unthrottled cassandra-stress mixed load (400 threads) with a uniform key
     distribution. Small rows keep the DB CPUs saturated with the disk below its
     limit, so compaction only gets the CPU its shares allow. No nemesis.
   test_type: longevity
@@ -118,7 +118,7 @@ stress_cmd: >-
   cassandra-stress mixed no-warmup cl=ONE duration=720m 'ratio(write=2,read=3)'
   -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=1) compaction(strategy=IncrementalCompactionStrategy)'
   -mode cql3 native
-  -rate threads=1000
+  -rate threads=400
   -pop 'dist=UNIFORM(1..666000000)'
   -col 'n=FIXED(1) size=FIXED(100)'
   -log interval=5
