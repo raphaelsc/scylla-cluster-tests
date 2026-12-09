@@ -1,0 +1,120 @@
+# Compaction controller comparison: square-wave write load, 4 h, controller v2 (rate_matching).
+#
+# One of two jobs (v1 and v2) testing the case Avi raised on scylladb/scylladb#32609: the
+# rate-matching controller sets its target from rates averaged over 30 minutes, so a load
+# that alternates every 30 minutes (a 1-hour period) is its worst case. When a busy half
+# starts, the window still holds the quiet half and the target is low; if each busy half
+# raises the backlog more than the rest of the period clears it, the backlog climbs period
+# after period. The jobs check whether the backlog at the end of each busy half grows from
+# one period to the next, and what each controller costs the reads.
+#
+# Node: i7ie.xlarge (x86, 4 vCPU, 32 GiB, 2500 GB NVMe), 4 shards, one tablet per shard, as
+# in the x86 CPU-bound 12 h jobs, from the x86 AMI of raphaelsc/scylla
+# compaction-rate-matching-controller. The controller is set with ALTER CLUSTER, see
+# pre_create_keyspace.
+#
+# Cluster: 1 DB node, RF 1, 1 loader (c6i.4xlarge), 1 monitor, no nemesis.
+# Stress (latte, data_dir/latte/compaction_controller_square_wave.rn; 100 B rows in the
+# cassandra-stress table, only "C0" written):
+#   prepare: 300M rows written once in key order (~44 GB, ~1.4x the RAM, so reads miss
+#            cache), unthrottled. In the 12 h x86 jobs the node took 100-127K writes/s,
+#            so ~40-50 min. The 30-minute rate window is full of writes when it ends.
+#   stress:  4 h, two latte runs at once:
+#            - writes, uniform keys, a square wave of 1-hour period starting high:
+#              60,000 writes/s for 30 min, then 6,000 writes/s (1 cycle in 10) for 30 min.
+#              4 periods. The rate is fixed, so both controllers get the same writes and
+#              what differs is the backlog and the reads. 60K/s is about half of what the
+#              node took unthrottled, so it stays reachable when compaction runs at 1000
+#              shares (statement group at 1/2 of the CPU), and needs ~12% of the CPU for
+#              compaction, more than the ~5% it gets at the minimum 50 shares.
+#            - reads, uniform keys, unthrottled, 256 in flight: they keep the reactors at
+#              100% in both halves, so compaction gets only the CPU its shares give it
+#              and does not catch up for free in the quiet half.
+#
+# How to tell the load is right (in the first hour, before comparing v1 and v2):
+#   - reactor at 95-100% on every shard in both halves;
+#   - writes at 60K/s and 6K/s in their halves (latte falls behind and catches up in
+#     bursts if 60K/s is out of reach: lower the rate then);
+#   - disk below saturation.
+#
+# What to compare: sstable count and compaction backlog at the end of each busy half
+# (periods 1-4), shares and target vs achieved through each step, read rate and p99 per half.
+# Only ICS tables feed rates to controller v2, so the schema is ICS.
+
+test_duration: 420
+test_metadata:
+  description: >-
+    Compaction controller comparison with a square-wave write load, controller v2
+    (rate_matching) selected via CQL cluster config. ScyllaDB build on a single i7ie.xlarge
+    node (x86, 4 shards), RF 1, ICS table, 300M-row population with latte, then 4 hours
+    of writes alternating every 30 minutes between 60,000 and 6,000 writes/s, next to
+    unthrottled reads that keep the DB CPUs saturated. Tests whether the 30-minute rate
+    window lets the backlog climb from one period to the next. No nemesis.
+  test_type: longevity
+  tier: ondemand
+  duration_class: medium
+  supported_backends:
+    - aws
+  stress_tools:
+    - latte
+  workload: mixed
+
+n_db_nodes: 1
+n_loaders: 1
+n_monitor_nodes: 1
+
+instance_type_db: 'i7ie.xlarge'
+instance_type_loader: 'c6i.4xlarge'
+
+user_prefix: 'cc-sq-v2-4h'
+
+nemesis_class_name: 'NoOpMonkey'
+# Scylla Manager is not used (no nemesis, no repair or backup).
+use_mgmt: false
+
+# Setting append_scylla_yaml replaces the default dict, so keep rf_rack_valid_keyspaces.
+append_scylla_yaml:
+  rf_rack_valid_keyspaces: true
+  # ICS compacts any tier of 2 runs when none holds min_threshold (4) runs unless this is
+  # set, and both controllers count only the tiers at min_threshold. As in the other
+  # write-heavy jobs.
+  compaction_enforce_min_threshold: true
+
+# The SCT defaults (setting append_scylla_args replaces them) plus debug logging of the
+# compaction rate/controller logger, so the per-minute controller decisions are in the DB
+# logs. --smp 4 pins one shard per vCPU, as in the x86 12 h jobs.
+append_scylla_args: >-
+  --blocked-reactor-notify-ms 25 --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc
+  --abort-on-internal-error 1 --abort-on-ebadf 1 --enable-sstable-key-validation 1
+  --logger-log-level compaction_rates=debug --smp 4
+
+# One tablet replica per shard; min/max_tablet_count pin the count so no split doubles the
+# compaction groups. The rune's schema() uses IF NOT EXISTS, so this schema wins.
+pre_create_keyspace:
+  - "ALTER CLUSTER WITH compaction_controller = 'rate_matching';"
+  - "CREATE KEYSPACE IF NOT EXISTS keyspace1 WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 4};"
+  - "CREATE TABLE IF NOT EXISTS keyspace1.standard1 (key blob PRIMARY KEY, \"C0\" blob, \"C1\" blob, \"C2\" blob, \"C3\" blob) WITH compaction = {'class': 'IncrementalCompactionStrategy'} AND tablets = {'min_tablet_count': '4', 'max_tablet_count': '4'};"
+
+prepare_write_cmd: >-
+  latte run --tag populate -f populate
+  --threads 8 --concurrency 128 --warmup 0
+  --request-timeout 30 --retries 10 --retry-interval 500ms,5s --sampling 5s
+  -d 300000000
+  -P row_count=300000000
+  data_dir/latte/compaction_controller_square_wave.rn
+
+stress_cmd:
+  - >-
+    latte run --tag square-writes -f write_square
+    --threads 4 --concurrency 128 --warmup 0 --rate 60000 --duration 240m
+    --request-timeout 30 --retries 10 --retry-interval 500ms,5s --sampling 5s
+    -P row_count=300000000 -P half_period_s=1800 -P low_divisor=10
+    data_dir/latte/compaction_controller_square_wave.rn
+  - >-
+    latte run --tag constant-reads -f read
+    --threads 4 --concurrency 64 --warmup 0 --duration 240m
+    --request-timeout 30 --retries 10 --retry-interval 500ms,5s --sampling 5s
+    -P row_count=300000000
+    data_dir/latte/compaction_controller_square_wave.rn
+
+round_robin: true

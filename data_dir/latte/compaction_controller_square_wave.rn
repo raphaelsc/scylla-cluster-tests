@@ -1,0 +1,78 @@
+// Square-wave write load for the compaction controller comparison jobs.
+//
+// The rate-matching controller (compaction_controller = 'rate_matching') sets its target from
+// rates averaged over a 30-minute window. A load that alternates every 30 minutes is its worst
+// case: the window lags each step, so the target is low when a busy half starts. This script
+// writes at the full rate for half_period_s seconds, then at 1/low_divisor of it for the next
+// half_period_s seconds, and so on, while 'read' keeps a constant read load.
+//
+// The table is the cassandra-stress one (key blob, "C0".."C3" blob); only "C0" is written.
+//
+// Population, each key once in order:
+// $ latte run -f populate -d 300000000 -P row_count=300000000 compaction_controller_square_wave.rn host
+//
+// Square-wave writes, uniform keys. The rate is the high level; a low half executes one cycle
+// in low_divisor and returns from the others without a query:
+// $ latte run -f write_square -r 60000 --duration 240m -P row_count=300000000
+//     -P half_period_s=1800 -P low_divisor=10 compaction_controller_square_wave.rn host
+//
+// Reads, uniform keys:
+// $ latte run -f read --duration 240m -P row_count=300000000 compaction_controller_square_wave.rn host
+
+use latte::*;
+
+const KEYSPACE = latte::param!("keyspace", "keyspace1");
+const TABLE = latte::param!("table", "standard1");
+const REPLICATION_FACTOR = latte::param!("replication_factor", 1);
+const KEY_SIZE = latte::param!("key_size", 10);
+const COLUMN_SIZE = latte::param!("column_size", 100);
+const ROW_COUNT = latte::param!("row_count", 1_000_000);
+// Length of each half of the period, high and low, in seconds of the run.
+const HALF_PERIOD_S = latte::param!("half_period_s", 1800);
+// The low half executes one cycle in low_divisor.
+const LOW_DIVISOR = latte::param!("low_divisor", 10);
+
+const P_STMT_WRITE = "latte_prep_stmt__write";
+const P_STMT_READ = "latte_prep_stmt__read";
+
+pub async fn schema(db) {
+    db.execute(`CREATE KEYSPACE IF NOT EXISTS ${KEYSPACE}
+        WITH REPLICATION = { 'class': 'NetworkTopologyStrategy', 'replication_factor': ${REPLICATION_FACTOR} }`).await?;
+    db.execute(`CREATE TABLE IF NOT EXISTS ${KEYSPACE}.${TABLE}
+        (key blob PRIMARY KEY, "C0" blob, "C1" blob, "C2" blob, "C3" blob)
+        WITH compaction = { 'class': 'IncrementalCompactionStrategy' }`).await?;
+}
+
+pub async fn prepare(db) {
+    // NOTE: print the keyspace name for the SCT stats exporter
+    println!("debug: Keyspace: {keyspace}", keyspace=KEYSPACE);
+    if HALF_PERIOD_S < 1 || LOW_DIVISOR < 1 {
+        return Err("'half_period_s' and 'low_divisor' must be at least 1");
+    }
+    db.prepare(P_STMT_WRITE, `INSERT INTO ${KEYSPACE}.${TABLE}(key, "C0") VALUES (:key, :c0)`).await?;
+    db.prepare(P_STMT_READ, `SELECT * FROM ${KEYSPACE}.${TABLE} WHERE key = :key`).await?;
+}
+
+async fn write_key(db, idx) {
+    db.execute_prepared(P_STMT_WRITE, [blob(idx, KEY_SIZE), blob(idx + ROW_COUNT, COLUMN_SIZE)]).await?
+}
+
+/// Writes keys 0..row_count in order, for the population.
+pub async fn populate(db, i) {
+    write_key(db, i % ROW_COUNT).await?
+}
+
+/// Writes uniformly random keys, every cycle in the high halves, one in low_divisor in the low ones.
+/// The run starts with a high half.
+pub async fn write_square(db, i) {
+    let half = db.elapsed_secs() as i64 / HALF_PERIOD_S;
+    if half % 2 == 1 && i % LOW_DIVISOR != 0 {
+        return;
+    }
+    write_key(db, hash_range(i, ROW_COUNT)).await?
+}
+
+/// Reads uniformly random keys.
+pub async fn read(db, i) {
+    db.execute_prepared(P_STMT_READ, [blob(hash_range(i, ROW_COUNT), KEY_SIZE)]).await?
+}
