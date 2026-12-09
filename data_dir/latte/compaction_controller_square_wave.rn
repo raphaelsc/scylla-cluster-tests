@@ -53,8 +53,9 @@ pub async fn prepare(db) {
     db.prepare(P_STMT_READ, `SELECT * FROM ${KEYSPACE}.${TABLE} WHERE key = :key`).await?;
 }
 
+// Returns the Result, unchecked: the callers apply `?` to it.
 async fn write_key(db, idx) {
-    db.execute_prepared(P_STMT_WRITE, [blob(idx, KEY_SIZE), blob(idx + ROW_COUNT, COLUMN_SIZE)]).await?
+    db.execute_prepared(P_STMT_WRITE, [blob(idx, KEY_SIZE), blob(idx + ROW_COUNT, COLUMN_SIZE)]).await
 }
 
 /// Writes keys 0..row_count in order, for the population.
