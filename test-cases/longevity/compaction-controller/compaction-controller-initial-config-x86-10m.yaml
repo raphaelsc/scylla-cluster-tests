@@ -1,0 +1,75 @@
+# Checks that a build of compaction-rate-matching-controller_v11 installs /etc/scylla/initial.cql,
+# names it in the installed scylla.yaml (initial_cluster_config_file), and that a new
+# cluster is created with it, so it runs the rate-matching compaction controller.
+#
+# Unlike the other compaction controller jobs, it sets no controller: no ALTER CLUSTER
+# and no scylla.yaml option. The controller can only come from initial.cql. SCT keeps
+# keys of the installed scylla.yaml that it does not model, so the
+# initial_cluster_config_file line survives its scylla.yaml edits.
+#
+# What to look for in the DB logs after the run:
+#   - the node that creates the cluster logs "creating the cluster with the initial
+#     cluster config: compaction_controller = 'rate_matching'"
+#   - the other two log "Ignoring the initial cluster config: this node joins an existing cluster."
+#   - compaction_rates debug lines show the rate-matching controller setting shares
+#     ("setting shares from ... target ... achieved ..."), not shadow-mode lines
+#
+# Cluster:
+#   3 DB nodes (i7ie.xlarge), 1 loader, 1 monitor
+# Stress:
+#   10 min of mixed 50/50 load over 20M keys, no population first
+
+test_duration: 60
+test_metadata:
+  description: >-
+    Checks that a BYO ScyllaDB build installs /etc/scylla/initial.cql and names it in the
+    installed scylla.yaml, and that a new 3-node cluster of i7ie.xlarge is created with it and
+    runs the rate-matching compaction controller. No controller is set by the job. 10 minutes of
+    mixed cassandra-stress load on an ICS table, no nemesis.
+  test_type: longevity
+  tier: ondemand
+  duration_class: short
+  supported_backends:
+    - aws
+  stress_tools:
+    - cassandra-stress
+  workload: mixed
+
+n_db_nodes: 3
+n_loaders: 1
+n_monitor_nodes: 1
+
+instance_type_db: 'i7ie.xlarge'
+instance_type_loader: 'c6i.large'
+
+user_prefix: 'cc-initial-config-x86'
+
+nemesis_class_name: 'NoOpMonkey'
+
+# No compaction_controller here: initial.cql must set it.
+append_scylla_yaml:
+  rf_rack_valid_keyspaces: true
+
+# The SCT defaults plus debug logging of the compaction rate/controller logger, which
+# shows which controller sets the shares. --smp 4 as in the other x86 jobs.
+append_scylla_args: >-
+  --blocked-reactor-notify-ms 25 --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc
+  --abort-on-internal-error 1 --abort-on-ebadf 1 --enable-sstable-key-validation 1
+  --logger-log-level compaction_rates=debug --smp 4
+
+# An ICS table, the only strategy the rate-matching controller models, with one tablet
+# replica per shard. No ALTER CLUSTER: the controller must come from initial.cql.
+pre_create_keyspace:
+  - "CREATE KEYSPACE IF NOT EXISTS keyspace1 WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} AND tablets = {'initial': 4};"
+  - "CREATE TABLE IF NOT EXISTS keyspace1.standard1 (key blob PRIMARY KEY, \"C0\" blob, \"C1\" blob, \"C2\" blob, \"C3\" blob) WITH compaction = {'class': 'IncrementalCompactionStrategy'} AND tablets = {'min_tablet_count': '4', 'max_tablet_count': '4'};"
+
+stress_cmd: >-
+  cassandra-stress mixed no-warmup cl=QUORUM duration=10m 'ratio(write=1,read=1)'
+  -schema 'replication(strategy=NetworkTopologyStrategy,replication_factor=3) compaction(strategy=IncrementalCompactionStrategy)'
+  -mode cql3 native
+  -rate threads=50
+  -pop dist=UNIFORM(1..20000000)
+  -col 'n=FIXED(4) size=FIXED(256)'
+  -log interval=5
+
+round_robin: true
