@@ -8,6 +8,18 @@
 # build of raphaelsc/scylla (or the AMI baked from it); the controller is selected
 # with ALTER CLUSTER (CQL cluster config), see pre_create_keyspace.
 #
+# Runs on i8ge.xlarge limited to 2 shards (--smp 2), not on i8g.large as up to build #2
+# (2026-12-07). Both have the same Graviton4 core, and on i8g.large v2 wrote 16% less than v1,
+# while on i8ge.xlarge with 4 shards it wrote 1% more. Keeping the CPU core, the shard count
+# and the memory per shard of i8g.large, this run tells whether the gap follows the shard count
+# or the machine. What still differs from i8g.large:
+#   - the disk: io_properties of i8ge.xlarge are 500 MB/s write and 1000 MB/s read for the
+#     node, so 250 / 500 MB/s per shard, against 206 / 263 MB/s per shard on i8g.large;
+#   - the other 2 vCPUs are left to the OS, interrupts and the agents, which shared the
+#     2 shards' cores on i8g.large.
+# --memory 14G gives each shard ~7.5 GB, as on i8g.large (7.3 GB) and on the 4-shard
+# i8ge.xlarge runs (7.6 GB), so the cache per shard stays the same.
+#
 # Why CPU-bound: with 1 KB rows the node is disk-bound. In the 24 h write-heavy runs
 # of 2026-11-17 the disk carried ~180 MB/s of writes and ~190 MB/s of reads,
 # compaction I/O waited 37-49 ms in the queue, and halving the compaction shares of a
@@ -17,12 +29,12 @@
 # load: reactors at 100% on both shards, compaction I/O queue delay 0.2-0.3 ms, the
 # disk 31-53% busy. This job runs it for 12 h.
 #
-# Cluster: 1 DB node (i8g.large), RF 1, 1 loader (c6i.4xlarge), 1 monitor, no nemesis.
-# Same DB node as the disk-bound job. The loader is larger than its c6i.xlarge: small
+# Cluster: 1 DB node (i8ge.xlarge, 2 shards), RF 1, 1 loader (c6i.4xlarge), 1 monitor, no nemesis.
+# The disk-bound job ran on i8g.large. The loader is larger than its c6i.xlarge: small
 # rows mean more operations per second (the 4 h run's loader sat at 14-17% CPU).
 # Stress:
 #   rows:    1 column of 100 B instead of 4 x 256 B.
-#   prepare: 150M rows written once (~22 GB, ~1.4x the node's RAM, the same logical
+#   prepare: 150M rows written once (~22 GB, ~1.4x Scylla's 14 GB, the same logical
 #            size as the 25M x 1 KB of the disk-bound job, so reads still miss
 #            cache). 400 threads: 22.5 min at 110K rows/s in the 4 h run.
 #   stress:  12 h of cassandra-stress mixed, 95% writes / 5% reads, NOT throttled,
@@ -35,8 +47,8 @@
 #     the disk-bound job.
 #
 # Disk: the 4 h run used 57-98 GB of the filesystem (v1) and 57-117 GB (v2) against
-# 164-268 GB for the disk-bound job; the 468 GB NVMe has room for 12 h. Bloom filters
-# for ~150M keys x 6-8 versions take ~1-1.5 GB of the 16 GB of RAM.
+# 164-268 GB for the disk-bound job; the 2500 GB NVMe has room for 12 h. Bloom filters
+# for ~150M keys x 6-8 versions take ~1-1.5 GB of Scylla's 14 GB.
 # Only ICS tables feed rates to controller v2, so the schema is ICS.
 
 test_duration: 840
@@ -44,7 +56,8 @@ test_metadata:
   description: >-
     Compaction controller comparison, CPU-bound write-heavy workload (95% writes / 5%
     reads, 100 B rows) with controller v2 selected via CQL cluster config. ScyllaDB build on
-    a single small node, RF 1, ICS table, 150M-row population then 12 hours of
+    a single i8ge.xlarge node (arm64) limited to 2 shards and 14 GB, RF 1, ICS table,
+    150M-row population then 12 hours of
     unthrottled cassandra-stress mixed load with a uniform key distribution. Small
     rows keep the DB CPUs saturated with the disk below its limit, so compaction
     only gets the CPU its shares allow. No nemesis.
@@ -61,7 +74,7 @@ n_db_nodes: 1
 n_loaders: 1
 n_monitor_nodes: 1
 
-instance_type_db: 'i8g.large'
+instance_type_db: 'i8ge.xlarge'
 instance_type_loader: 'c6i.4xlarge'
 
 user_prefix: 'cc-wh-cpu-v2-12h'
@@ -83,13 +96,14 @@ append_scylla_yaml:
 
 # Scylla command line: the SCT defaults (setting append_scylla_args replaces them)
 # plus debug logging of the compaction rate/controller logger, so the per-minute
-# controller decisions are in the DB logs next to the metrics.
+# controller decisions are in the DB logs next to the metrics. --smp 2 and --memory 14G
+# give the 2 shards and the memory per shard of i8g.large (see the header).
 append_scylla_args: >-
   --blocked-reactor-notify-ms 25 --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc
   --abort-on-internal-error 1 --abort-on-ebadf 1 --enable-sstable-key-validation 1
-  --logger-log-level compaction_rates=debug
+  --logger-log-level compaction_rates=debug --smp 2 --memory 14G
 
-# One tablet replica per shard. i8g.large has 2 vCPUs, so 2 shards; one node with RF 1 gives
+# One tablet replica per shard. --smp 2 gives 2 shards; one node with RF 1 gives
 # 2 tablet replicas, one per shard.
 # min/max_tablet_count pin the count, so the table growing past the 5 GB default
 # tablet size never triggers a split, which would double the compaction groups
